@@ -39,8 +39,11 @@ const unsigned long ENVIO_MS        = 5000;   // envío periódico
 const unsigned long LLAMA_CONFIRMAR_MS = 500;  // la llama tiene que verse sostenida este tiempo para dar alarma
 const unsigned long LLAMA_HUECO_MS     = 300;  // huecos más cortos (parpadeo) no cortan el tramo de llama
 const unsigned long LLAMA_RETENER_MS   = 2000; // sin ver llama este tiempo -> alarma despejada
+const unsigned long IR_ESTABLE_MS   = 200;    // el TCRT5000 tiene que mantener el estado este tiempo (antirrebote)
 const unsigned long PIR_CALENTAR_MS = 20000;  // el PIR da falsos positivos al arrancar
 const unsigned long ESTADO_MS       = 1000;   // línea de estado por serie + lectura del BME280
+const unsigned long WIFI_ESPERA_MS   = 5000;  // al arrancar, espera el WiFi como máximo esto y sigue
+const unsigned long WIFI_REINTENTO_MS = 15000; // sin WiFi, se vuelve a intentar cada tanto (sin bloquear)
 const unsigned long BME_REINTENTO_MS = 10000; // si el BME280 no responde, se reintenta este cada tanto
 const int           BME_FALLOS_MAX   = 3;     // lecturas inválidas seguidas antes de reiniciarlo
 
@@ -52,12 +55,16 @@ unsigned long ultimoReintentoBme = 0;
 float temperatura = NAN, humedad = NAN, presion = NAN;
 
 unsigned long ultimoEnvio = 0;
+unsigned long ultimoIntentoWifi = 0;
 unsigned long ultimoEstado = 0;
 bool pirListo = false;
 unsigned long ultimaLlama = 0;   // última lectura con llama
 unsigned long llamaDesde  = 0;   // inicio del tramo actual con llama (0 = no hay tramo)
 bool llama = false;              // alarma de llama confirmada
 bool llamaAnt = false, irAnt = false, pirAnt = false;
+bool irEstado = false;           // estado filtrado del TCRT5000 (true = objeto cerca)
+bool irCrudoAnt = false;         // última lectura cruda
+unsigned long irCambioMs = 0;    // cuándo cambió por última vez la lectura cruda
 
 // Inicia el BME280 probando las dos direcciones posibles
 bool iniciarBme() {
@@ -149,21 +156,31 @@ void setup() {
   bmeOk = iniciarBme();
   Serial.println(bmeOk ? "BME280 OK" : "BME280 no encontrado");
 
-  // WiFi: espera hasta 15 s; si se corta después, el ESP32 reconecta solo
+  // WiFi: espera un rato corto; si no conecta, el programa sigue igual
+  // (los sensores funcionan sin red) y loop() lo reintenta cada WIFI_REINTENTO_MS.
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  ultimoIntentoWifi = millis();
   Serial.print("Conectando a WiFi");
-  for (int i = 0; i < 30 && WiFi.status() != WL_CONNECTED; i++) {
-    delay(500);
+  while (WiFi.status() != WL_CONNECTED && millis() - ultimoIntentoWifi < WIFI_ESPERA_MS) {
+    delay(250);
     Serial.print(".");
   }
   if (WiFi.status() == WL_CONNECTED) Serial.printf("\nConectado, IP %s\n", WiFi.localIP().toString().c_str());
-  else                               Serial.println("\nNo se pudo conectar (sigue intentando en segundo plano)");
+  else Serial.printf("\nSin WiFi por ahora, se sigue sin red (reintento cada %lu s)\n", WIFI_REINTENTO_MS / 1000);
 
   Serial.printf("PIR en calentamiento (%lu s)...\n", PIR_CALENTAR_MS / 1000);
 }
 
 void loop() {
   unsigned long ahora = millis();
+
+  // WiFi: si no hay conexión, reintentar cada tanto. WiFi.begin() no bloquea.
+  if (WiFi.status() != WL_CONNECTED && ahora - ultimoIntentoWifi >= WIFI_REINTENTO_MS) {
+    ultimoIntentoWifi = ahora;
+    Serial.println("[WIFI] reintentando conexión...");
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+  }
 
   // Llama: el comparador del KY-026 parpadea con la llama.
   // - Un "tramo" de llama sigue vivo mientras los huecos sean < LLAMA_HUECO_MS.
@@ -177,7 +194,15 @@ void loop() {
   if (!llama && tramoVivo && ahora - llamaDesde >= LLAMA_CONFIRMAR_MS) llama = true;
   if (llama && ahora - ultimaLlama >= LLAMA_RETENER_MS)                llama = false;
 
-  bool ir  = digitalRead(PIN_IR) == LOW;
+  // TCRT5000: con un objeto en el borde del alcance la salida rebota muchas veces
+  // por segundo; el estado solo cambia si la lectura se mantiene IR_ESTABLE_MS.
+  bool irCrudo = digitalRead(PIN_IR) == LOW;
+  if (irCrudo != irCrudoAnt) {
+    irCrudoAnt = irCrudo;
+    irCambioMs = ahora;
+  }
+  if (irCrudo != irEstado && ahora - irCambioMs >= IR_ESTABLE_MS) irEstado = irCrudo;
+  bool ir = irEstado;
   bool pir = (ahora > PIR_CALENTAR_MS) && digitalRead(PIN_PIR) == HIGH;
 
   // --- Logs de estado: eventos cuando algo cambia ---
