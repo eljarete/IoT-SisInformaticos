@@ -14,6 +14,7 @@
         &presion_hpa=..&llama_detectada=..&reflectancia_raw=..&objeto_detectado=..&movimiento_detectado=..
 */
 
+#include <cmath>
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Wire.h>
@@ -35,27 +36,85 @@ const int PIN_PIR     = 25;  // HIGH = movimiento
 
 // ---------- Tiempos ----------
 const unsigned long ENVIO_MS        = 5000;   // envío periódico
-const unsigned long LLAMA_RETENER_MS = 2000;  // la llama parpadea: se mantiene "1" este tiempo
+const unsigned long LLAMA_CONFIRMAR_MS = 500;  // la llama tiene que verse sostenida este tiempo para dar alarma
+const unsigned long LLAMA_HUECO_MS     = 300;  // huecos más cortos (parpadeo) no cortan el tramo de llama
+const unsigned long LLAMA_RETENER_MS   = 2000; // sin ver llama este tiempo -> alarma despejada
 const unsigned long PIR_CALENTAR_MS = 20000;  // el PIR da falsos positivos al arrancar
-const unsigned long ESTADO_MS       = 1000;   // línea de estado por serie
+const unsigned long ESTADO_MS       = 1000;   // línea de estado por serie + lectura del BME280
+const unsigned long BME_REINTENTO_MS = 10000; // si el BME280 no responde, se reintenta este cada tanto
+const int           BME_FALLOS_MAX   = 3;     // lecturas inválidas seguidas antes de reiniciarlo
 
 BME280 bme;
 bool bmeOk = false;
+int  fallosBme = 0;
+unsigned long ultimoReintentoBme = 0;
+// Última lectura válida del BME280 (NAN = no hay dato válido; no se envía)
+float temperatura = NAN, humedad = NAN, presion = NAN;
 
 unsigned long ultimoEnvio = 0;
 unsigned long ultimoEstado = 0;
 bool pirListo = false;
-unsigned long ultimaLlama = 0;
+unsigned long ultimaLlama = 0;   // última lectura con llama
+unsigned long llamaDesde  = 0;   // inicio del tramo actual con llama (0 = no hay tramo)
+bool llama = false;              // alarma de llama confirmada
 bool llamaAnt = false, irAnt = false, pirAnt = false;
+
+// Inicia el BME280 probando las dos direcciones posibles
+bool iniciarBme() {
+  bme.setI2CAddress(0x76);
+  if (bme.beginI2C()) return true;
+  bme.setI2CAddress(0x77);
+  return bme.beginI2C();
+}
+
+// Lee el BME280 una vez y deja el resultado en temperatura/humedad/presion.
+// Si la lectura no es creíble (cable flojo, sensor reiniciado) no se usa; tras
+// BME_FALLOS_MAX fallos seguidos se vuelve a inicializar cada BME_REINTENTO_MS.
+void leerBme(unsigned long ahora) {
+  temperatura = humedad = presion = NAN;
+
+  if (!bmeOk) {
+    if (ahora - ultimoReintentoBme < BME_REINTENTO_MS) return;
+    ultimoReintentoBme = ahora;
+    bmeOk = iniciarBme();
+    if (!bmeOk) return;
+    fallosBme = 0;
+    Serial.println("[BME280] reconectado");
+  }
+
+  uint8_t id = bme.readRegister(BME280_CHIP_ID_REG);  // 0x60 = BME280, 0x58 = BMP280
+  float t = bme.readTempC();
+  float h = bme.readFloatHumidity();
+  float p = bme.readFloatPressure() / 100.0f;          // Pa -> hPa
+
+  bool valida = (id == 0x60 || id == 0x58)
+             && t > -20 && t < 80
+             && h >= 0  && h <= 100
+             && p > 800 && p < 1100;                   // NAN da falso en todas las comparaciones
+  if (valida) {
+    temperatura = t;
+    humedad     = h;
+    presion     = p;
+    fallosBme   = 0;
+    return;
+  }
+
+  fallosBme++;
+  Serial.printf("[BME280] lectura inválida (id=0x%02X T=%.1f H=%.1f P=%.1f)\n", id, t, h, p);
+  if (fallosBme >= BME_FALLOS_MAX) {
+    bmeOk = false;
+    ultimoReintentoBme = ahora;
+    Serial.printf("[BME280] sin respuesta válida, se reintenta cada %lu s\n", BME_REINTENTO_MS / 1000);
+  }
+}
 
 void enviar(bool llama, bool ir, bool pir) {
   String url = String("http://") + SERVER_HOST + ":" + SERVER_PORT + "/sensor_values"
              + "?id_nodo=" + NODE_ID + "&zona=" + ZONA;
-  if (bmeOk) {
-    url += "&temperatura_c=" + String(bme.readTempC(), 1);
-    url += "&humedad_pct="   + String(bme.readFloatHumidity(), 1);
-    url += "&presion_hpa="   + String(bme.readFloatPressure() / 100.0, 1);  // Pa -> hPa
-  }
+  // Solo valores válidos del BME280 (leídos en leerBme)
+  if (!std::isnan(temperatura)) url += "&temperatura_c=" + String(temperatura, 1);
+  if (!std::isnan(humedad))     url += "&humedad_pct="   + String(humedad, 1);
+  if (!std::isnan(presion))     url += "&presion_hpa="   + String(presion, 1);
   url += "&llama_detectada="      + String(llama)
        + "&reflectancia_raw="     + String(analogRead(PIN_TCRT_AO))
        + "&objeto_detectado="     + String(ir)
@@ -85,14 +144,9 @@ void setup() {
   pinMode(PIN_IR,    INPUT_PULLUP);
   pinMode(PIN_PIR,   INPUT_PULLDOWN);
 
-  // BME280: prueba las dos direcciones posibles
+  // BME280 (si no está, leerBme lo reintenta cada BME_REINTENTO_MS)
   Wire.begin(21, 22);
-  bme.setI2CAddress(0x76);
-  bmeOk = bme.beginI2C();
-  if (!bmeOk) {
-    bme.setI2CAddress(0x77);
-    bmeOk = bme.beginI2C();
-  }
+  bmeOk = iniciarBme();
   Serial.println(bmeOk ? "BME280 OK" : "BME280 no encontrado");
 
   // WiFi: espera hasta 15 s; si se corta después, el ESP32 reconecta solo
@@ -111,9 +165,17 @@ void setup() {
 void loop() {
   unsigned long ahora = millis();
 
-  // Llama: el sensor parpadea, así que se considera "llama" si se vio en los últimos 2 s
-  if (digitalRead(PIN_LLAMA) == HIGH) ultimaLlama = ahora;
-  bool llama = (ultimaLlama != 0) && (ahora - ultimaLlama < LLAMA_RETENER_MS);
+  // Llama: el comparador del KY-026 parpadea con la llama.
+  // - Un "tramo" de llama sigue vivo mientras los huecos sean < LLAMA_HUECO_MS.
+  // - La alarma se da si el tramo dura LLAMA_CONFIRMAR_MS (un pulso suelto no alcanza).
+  // - Se despeja tras LLAMA_RETENER_MS sin ver llama.
+  if (digitalRead(PIN_LLAMA) == HIGH) {
+    if (llamaDesde == 0 || ahora - ultimaLlama > LLAMA_HUECO_MS) llamaDesde = ahora;  // tramo nuevo
+    ultimaLlama = ahora;
+  }
+  bool tramoVivo = (llamaDesde != 0) && (ahora - ultimaLlama <= LLAMA_HUECO_MS);
+  if (!llama && tramoVivo && ahora - llamaDesde >= LLAMA_CONFIRMAR_MS) llama = true;
+  if (llama && ahora - ultimaLlama >= LLAMA_RETENER_MS)                llama = false;
 
   bool ir  = digitalRead(PIN_IR) == LOW;
   bool pir = (ahora > PIR_CALENTAR_MS) && digitalRead(PIN_PIR) == HIGH;
@@ -130,13 +192,11 @@ void loop() {
   // --- Línea de estado cada segundo ---
   if (ahora - ultimoEstado >= ESTADO_MS) {
     ultimoEstado = ahora;
-    float t = bmeOk ? bme.readTempC()                  : NAN;
-    float h = bmeOk ? bme.readFloatHumidity()          : NAN;
-    float p = bmeOk ? bme.readFloatPressure() / 100.0f : NAN;
+    leerBme(ahora);  // una sola lectura por segundo, la usan el log y el envío
     Serial.printf("{\"tiempo_activo_ms\":%lu,\"temperatura_c\":%.1f,\"humedad_pct\":%.1f,\"presion_hpa\":%.1f,"
                   "\"llama_detectada\":%d,\"reflectancia_raw\":%d,\"objeto_detectado\":%d,"
                   "\"movimiento_detectado\":%d,\"pir_listo\":%d,\"wifi_conectado\":%d}\n",
-                  ahora, t, h, p, llama, analogRead(PIN_TCRT_AO), ir, pir, pirListo,
+                  ahora, temperatura, humedad, presion, llama, analogRead(PIN_TCRT_AO), ir, pir, pirListo,
                   WiFi.status() == WL_CONNECTED);
   }
 
