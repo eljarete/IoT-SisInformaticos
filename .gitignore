@@ -1,0 +1,8 @@
+.pio/
+.vscode/
+config_local.h
+flask/.env
+flask/__pycache__/
+docker/.env
+docker/data/
+docker/explorer-data/

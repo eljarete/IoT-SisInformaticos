@@ -20,13 +20,37 @@
 #include <Wire.h>
 #include <SparkFunBME280.h>
 
+#if defined(__has_include) && __has_include("config_local.h")
+#include "config_local.h"
+#endif
+
 // ---------- Configuración ----------
-const char* WIFI_SSID   = "PERLA";
-const char* WIFI_PASS   = "C38242174";
-const char* SERVER_HOST = "10.104.26.97";   // IP de la PC con el servidor Flask
-const int   SERVER_PORT = 5000;              // puerto de Flask
-const char* NODE_ID     = "esp32_sens_cocina_01";
-const char* ZONA        = "cocina";
+// Valores por defecto si no existe config_local.h (o falta alguna clave)
+#ifndef CFG_WIFI_SSID
+#define CFG_WIFI_SSID   "PERLA"
+#endif
+#ifndef CFG_WIFI_PASS
+#define CFG_WIFI_PASS   "C38242174"
+#endif
+#ifndef CFG_SERVER_HOST
+#define CFG_SERVER_HOST "10.104.26.97"
+#endif
+#ifndef CFG_SERVER_PORT
+#define CFG_SERVER_PORT 5000
+#endif
+#ifndef CFG_NODE_ID
+#define CFG_NODE_ID     "esp32_sens_cocina_01"
+#endif
+#ifndef CFG_ZONA
+#define CFG_ZONA        "cocina"
+#endif
+
+const char* WIFI_SSID   = CFG_WIFI_SSID;
+const char* WIFI_PASS   = CFG_WIFI_PASS;
+const char* SERVER_HOST = CFG_SERVER_HOST;   // IP de la PC con el servidor Flask
+const int   SERVER_PORT = CFG_SERVER_PORT;   // puerto de Flask
+const char* NODE_ID     = CFG_NODE_ID;
+const char* ZONA        = CFG_ZONA;
 
 // ---------- Pines ----------
 const int PIN_LLAMA   = 27;  // HIGH = llama (comprobado con mechero)
@@ -35,7 +59,8 @@ const int PIN_TCRT_AO = 35;  // analógico 0..4095, baja con más reflejo
 const int PIN_PIR     = 25;  // HIGH = movimiento
 
 // ---------- Tiempos ----------
-const unsigned long ENVIO_MS        = 5000;   // envío periódico
+const unsigned long ENVIO_MS          = 5000;   // envío periódico
+const unsigned long HTTP_REINTENTO_MS = 15000;  // si el servidor Flask no responde, espaciar reintentos
 const unsigned long LLAMA_CONFIRMAR_MS = 500;  // la llama tiene que verse sostenida este tiempo para dar alarma
 const unsigned long LLAMA_HUECO_MS     = 300;  // huecos más cortos (parpadeo) no cortan el tramo de llama
 const unsigned long LLAMA_RETENER_MS   = 2000; // sin ver llama este tiempo -> alarma despejada
@@ -55,6 +80,7 @@ unsigned long ultimoReintentoBme = 0;
 float temperatura = NAN, humedad = NAN, presion = NAN;
 
 unsigned long ultimoEnvio = 0;
+bool ultimoEnvioOk = true;
 unsigned long ultimoIntentoWifi = 0;
 unsigned long ultimoEstado = 0;
 bool pirListo = false;
@@ -115,7 +141,7 @@ void leerBme(unsigned long ahora) {
   }
 }
 
-void enviar(bool llama, bool ir, bool pir) {
+bool enviar(bool llama, bool ir, bool pir) {
   String url = String("http://") + SERVER_HOST + ":" + SERVER_PORT + "/sensor_values"
              + "?id_nodo=" + NODE_ID + "&zona=" + ZONA;
   // Solo valores válidos del BME280 (leídos en leerBme)
@@ -127,19 +153,26 @@ void enviar(bool llama, bool ir, bool pir) {
        + "&objeto_detectado="     + String(ir)
        + "&movimiento_detectado=" + String(pir);
 
+  if (SERVER_HOST[0] == '\0') {
+    Serial.println("[HTTP] SERVER_HOST vacío, no se envía");
+    return false;
+  }
+
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("[WIFI] sin conexión, no se envía");
-    return;
+    return false;
   }
 
   HTTPClient http;
-  http.setTimeout(2000);
+  http.setConnectTimeout(800);
+  http.setTimeout(1000);
   http.begin(url);
   int code = http.GET();
   http.end();
 
   if (code > 0) Serial.printf("[HTTP] %d  %s\n", code, url.c_str());
   else          Serial.printf("[HTTP] error: %s  %s\n", http.errorToString(code).c_str(), url.c_str());
+  return code > 0;
 }
 
 void setup() {
@@ -226,9 +259,10 @@ void loop() {
   }
 
   bool cambio = (llama != llamaAnt) || (ir != irAnt) || (pir != pirAnt);
-  if (cambio || ahora - ultimoEnvio >= ENVIO_MS) {
-    enviar(llama, ir, pir);
-    ultimoEnvio = ahora;
+  unsigned long intervaloEnvio = ultimoEnvioOk ? ENVIO_MS : HTTP_REINTENTO_MS;
+  if (cambio || ahora - ultimoEnvio >= intervaloEnvio) {
+    ultimoEnvioOk = enviar(llama, ir, pir);
+    ultimoEnvio = millis();
     llamaAnt = llama;
     irAnt    = ir;
     pirAnt   = pir;
