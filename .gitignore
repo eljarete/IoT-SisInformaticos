@@ -2,6 +2,7 @@
 .vscode/
 config_local.h
 flask/.env
+flask/.venv/
 flask/__pycache__/
 docker/.env
 docker/data/
